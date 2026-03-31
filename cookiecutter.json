@@ -1,0 +1,8 @@
+{
+  "module_name": "패키지 이름 입력",
+  "version": "버전 예시: 0.0.1",
+  "description": "모듈 설명 입력",
+  "python_ver": "예시: >=3.10",
+  "author_name": "이름 입력",
+  "email":"이메일 입력"
+}
