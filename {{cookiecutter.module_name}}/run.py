@@ -1,34 +1,65 @@
 import sys
 import os 
 import argparse
+from pathlib import Path
 import warnings
 warnings.filterwarnings('ignore')
 
 from utilskit import utils as u
+import logie as lo
 
 from module import container
 
 
+# [2.5.6] @done_log: `run.py` 에서 오류가 났을 경우의 에러 로깅 로직 추가
+# running 함수 내부 수정
 def running(args):
     try:
         run_mode = args.run_mode
         env = args.env
         role = args.role # 추가
-        # local = args.local
         engine_ = args.engine
         testing_pin = args.pin
-        
+
+        # [2.5.6] @done_log: 경로 인자 추가 
+        # [2.5.6] @done_log: 로그 생성 위치를 container.py 에서 run.py 로 변경
+        module_path = Path(__file__).resolve().parent
+
+        # 로그 파일 생성
+        if engine_ == "k8s":
+            log = lo.get_json_logger("analy_module")
+        elif engine_ in ["docker", "direct"]:
+            log_path = str(module_path / 'log' / run_mode / role)
+            log = lo.get_logger(
+                log_id='analy_module',
+                log_path=log_path,
+                log_name='total'
+            )
+        else:
+            raise KeyError(f"engine 인자값이 잘못입력되었습니다({engine_}). 'k8s', 'docker' ,'direct' 중 하나의 값을 입력해야합니다.\n")
+
+
         # 컨테이너 생성
         Container = container.Container(
             engine_=engine_,
             run_mode=run_mode,
             env=env,
-            role=role, # 추가
-            # local=local
+            role=role,
+            module_path=module_path
         )
 
+        # 일반 실행
+        if run_mode == 'normal':
+            cont_status, cont_error_info, cont_error_msg = Container.run(
+                log=log,
+                testing_pin=testing_pin
+            )
+            if cont_status == 2:
+                print(cont_error_info)
+                print(cont_error_msg)
+
         # 스케줄러 방식 실행
-        if run_mode == 'schedule':
+        elif run_mode == 'schedule':
             from apscheduler.schedulers.background import BlockingScheduler
 
             # sched_mode = config.get('Run', 'sched_mode')
@@ -85,24 +116,17 @@ def running(args):
                 )
                 return JSONResponse(content=result_dict)
             
-            # host = config.get('Run', 'api_host')
-            # port = config.getint('Run', 'api_port')
             uvicorn.run("run_api:app", host=host, port=port, reload=False)
-        # 일반 실행
-        elif run_mode == 'normal':
-            cont_status, cont_error_info, cont_error_msg = Container.run(testing_pin)
-            if cont_status == 2:
-                print(cont_error_info)
-                print(cont_error_msg)
-                sys.exit()
         else:
-            print(f"Run mode '{run_mode}' does not exist. Please choose one of: schedule, api, or normal")
-            raise ValueError('실행 모드 설정 에러')
+            raise ValueError(f"Run mode '{run_mode}' does not exist. Please choose one of: [normal, schedule, api]")
+        
     except Exception:
-        print("running 계층 에러 발생")
-        print(u.get_error_info())
+        module_path = Path(__file__).resolve().parent
+        with open(module_path / "log" / "run_error.log", "a", encoding="utf-8-sig") as f:
+            f.write(f"runing 에러 발생\n{u.get_error_info()}\n")
 
-   
+
+# run.py 내부 main 함수 수정
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--run_mode", type=str, choices=['normal', 'schedule', 'api'], required=True, help="실행 방식 선택")
@@ -110,7 +134,6 @@ def main():
     parser.add_argument("--role",     type=str, choices=['producer', 'consumer'],      required=True, help="컨테이너의 역할")
     parser.add_argument("--engine",   type=str, choices=['k8s', 'docker', 'direct'],   required=True, help="실행 엔진 선택")
     parser.add_argument("--pin")
-    # parser.add_argument('--local', action="store_true")
     args = parser.parse_args()
     running(args)
 

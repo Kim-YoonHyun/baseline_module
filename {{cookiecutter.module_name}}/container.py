@@ -13,14 +13,13 @@ from utilskit import utils as u
 from utilskit import dbutils as dbu
 
 import logie as lo
-from module.parameters import *
 from module import job
 from module import resulting as res
 
 
-# 컨테이너 클래스 생성
+# producer 와 consumer 로 구분하는 컨테이너 클래스 생성
 class Container:
-    def __init__(self, engine_, run_mode, env, role):
+    def __init__(self, engine_, run_mode, env, role, module_path):
         self.engine_ = engine_
         self.run_mode = run_mode
         self.role = role 
@@ -34,7 +33,7 @@ class Container:
         signal.signal(signal.SIGTERM, self._graceful_shutdown)
         signal.signal(signal.SIGINT, self._graceful_shutdown) 
 
-        self._setup_environment(env)
+        self._setup_environment(env, module_path)
         
 
     # ====================================================
@@ -64,21 +63,22 @@ class Container:
         sys.exit(0) # 반납을 마쳤으니 미련 없이 프로그램 완전 종료
 
     # ====================================================
-    # [2.4.0] @done_log: 함수 `_setup_environment` 에서 os.path.join 을 Path 로 변경
-    def _setup_environment(self, env):
+    # [2.5.6] @done_log: 함수 `_setup_environment` 에서 module_path 인자 추가 및 self. 변수 제거
+    def _setup_environment(self, env, module_path):
         """
         config 로드 및 각종 변수, config 설정값 검증 진행
         """
         # 기본 경로 설정
-        self.module_path = Path(__file__).resolve().parent
-        self.src_path = self.module_path.parent
-        self.system_path = self.src_path.parent
+        src_path = module_path.parent
+        self.system_path = src_path.parent
         
         # config 설정
-        config_path = self.system_path / "configs" / env / "config.ini"
+        config_path = self.system_path / "configs" / env / "analy_config.ini"
         config = self._load_config(config_path)
         self._assign_variables(config)
         
+
+
     # ====================================================
     def _load_config(self, config_path):
         config = configparser.ConfigParser()
@@ -102,7 +102,7 @@ class Container:
             raise ValueError(f"Config 필수 항목이 누락되었습니다: {e}")
 
     # ====================================================
-    def run(self, testing_pin=None):
+    def run(self, log, testing_pin=None):
         self.status = 0
         try:
             """
@@ -114,22 +114,7 @@ class Container:
             3: 정상 완료
             """
             # ================================================================
-            # 로그 파일 생성
-            if self.engine_ == "k8s":
-                log = lo.get_json_logger("module")
-            elif self.engine_ in ["docker", "direct"]:
-                log_path = os.path.join(self.module_path, 'log', f'{self.run_mode}', self.role)
-                log = lo.get_logger(
-                    log_id='module',
-                    log_path=log_path,
-                    log_name='total'
-                )
-
-            # ================================================================
-            # 현재 시간 추출
-            date_now = tiu.get_now('년-월-일 시:분:초')
-            date_ = date_now.split(' ')[0]
-            now = date_now.split(' ')[1]
+            # [2.5.7] @done_log: 현재 시간 추출을 위치별로 유동적으로 하도록 변경
 
             # ================================================================
             whole_start = time.time() 
@@ -142,12 +127,15 @@ class Container:
                         date_now = tiu.get_now('년-월-일 시:분:초')
                         date_ = date_now.split(' ')[0]
                         now = date_now.split(' ')[1]
-                        log.info(f"[producer]{date_} {now} 작업 추출 시작")
+                        log.info(f"[producer] {date_} {now} 작업 추출 시작")
                         self._run_producer(date_, now, log)
                         log.info(f'[producer] 작업 등록 완료. 컨테이너 종료.')
                         time.sleep(300)
                 # k8s 기반 실행인 경우
                 else:
+                    date_now = tiu.get_now('년-월-일 시:분:초')
+                    date_ = date_now.split(' ')[0]
+                    now = date_now.split(' ')[1]
                     log.info(
                         "[producer] 작업 추출 시작",
                         extra={
@@ -157,20 +145,25 @@ class Container:
                     )
                     self._run_producer(date_, now, log)
                     log.info(f'[producer] 작업 등록 완료. 컨테이너 종료.')
+
             # consumer 실행
             elif self.role == 'consumer':
+                date_now = tiu.get_now('년-월-일 시:분:초')
+                date_ = date_now.split(' ')[0]
+                now = date_now.split(' ')[1]
+                
                 # 무한 대기하며 큐에서 일이 떨어질 때마다 연산
                 if self.engine_ in ["docker", "direct"]:
-                    log.info(f"[consumer] {date_} {now} 작업 대기")
+                    log.info(f"[consumer] {date_} {now} 작업자 생성")
                 elif self.engine_ == "k8s":
                     log.info(
-                        "[comsumer] 작업 대기 시작",
+                        "[comsumer] 작업자 생성",
                         extra={
                             "date":date_,
                             "now":now
                         }
                     )
-                self._run_consumer(testing_pin, date_, now, log)
+                self._run_consumer(testing_pin, log)
         except Exception as e:
             self.status = 2
             error_info = u.get_error_info()
@@ -222,6 +215,68 @@ class Container:
         # 작업이 남아있는지 확인
         queue_len = self.redis_conn.llen('job_queue')         # 아직 컨베이어 벨트에 남은 티켓 수
         working_len = self.redis_conn.scard('working_buses')  # 작업자들이 현재 붙잡고 연산 중인 티켓 수
+        active_len = self.redis_conn.scard('active_buses')    # 현재 컨슈머가 들고 연산 중인 티켓 수 (추가)
+
+        # # [좀비 방어 로직] 
+        # # 대기 큐(job_queue)도 비었고, 일하는 컨슈머(active_buses)도 없는데 
+        # # working_buses에만 값이 남아있다면 100% 좀비 상태
+        # if queue_len == 0 and active_len == 0 and working_len > 0:
+        #     if self.engine_ in ["direct", "docker"]:
+        #         log.error(f"[Producer] 교착 상태 감지. {working_len}개의 좀비 작업을 강제 초기화합니다.")
+        #     elif self.engine_ == "k8s":
+        #         log.error("[producer] 교착 상태 감지 및 초기화", extra={"zombie_count": working_len})
+            
+        #     # 좀비 데이터 날려버리기
+        #     self.redis_conn.delete('working_buses')
+        #     working_len = 0 # 초기화 했으므로 0으로 만듦 (아래 로직 통과를 위해)
+        
+        # # [좀비 방어 로직2]
+        # # 대기 큐(job_queue)가 비었다면, 이론적으로 active_len은 점차 줄어들어 0이 되어야 함
+        # # queue_len이 0인데 특정 시간(예: 다음 스케줄 주기)이 지나도록 working_len이나 active_len이 
+        # # 남아있다면 그것은 고스트(좀비) 데이터일 확률이 99%
+        
+        # # 가장 단순하고 확실한 방어: 큐가 비어있고, 이전 배치가 끝났어야 할 시간이라면 무조건 초기화
+        # if queue_len == 0 and (working_len > 0 or active_len > 0):
+        #      if self.engine_ in ["direct", "docker"]:
+        #          log.error(f"[Producer] 교착 상태 감지. 대기 큐는 비었으나 잔류 작업 발견 (working: {working_len}, active: {active_len}). 모두 초기화합니다.")
+        #      elif self.engine_ == "k8s":
+        #          log.error("[producer] 교착 상태 감지 및 초기화", extra={"working_zombie": working_len, "active_zombie": active_len})
+             
+        #      self.redis_conn.delete('working_buses')
+        #      self.redis_conn.delete('active_buses')
+        #      working_len = 0
+        #      active_len = 0
+
+        # [좀비 방어 로직]
+        # [안전한 좀비 방어 로직: 2-Strike 아웃 제도]
+        # 큐는 비었는데 잔류 인원이 있는 경우 (정상적인 마지막 작업 처리 중 or 좀비)
+        if queue_len == 0 and (working_len > 0 or active_len > 0):
+            # Redis에 스트라이크 카운트 1 증가 (없으면 1로 생성됨)
+            strike_count = self.redis_conn.incr('zombie_strike_count')
+            
+            # 2번 연속(예: 5분 주기라면 10분 경과) 같은 상태라면 좀비 확정!
+            if strike_count >= 2:
+                if self.engine_ in ["direct", "docker"]:
+                    log.error(f"[Producer] 교착 상태 확정(Strike: {strike_count}). 잔류 작업(working: {working_len}, active: {active_len})을 초기화합니다.")
+                elif self.engine_ == "k8s":
+                    log.error("[producer] 교착 상태 감지 및 초기화", extra={"working_zombie": working_len, "active_zombie": active_len})
+                
+                # 좀비 찌꺼기 강제 청소
+                self.redis_conn.delete('working_buses')
+                self.redis_conn.delete('active_buses')
+                self.redis_conn.delete('zombie_strike_count') # 카운트도 초기화
+                working_len = 0
+                active_len = 0
+            else:
+                # 1번째 발견 시: 정상적인 막바지 작업일 수 있으므로 봐줌
+                if self.engine_ in ["direct", "docker"]:
+                    log.info(f"[Producer] 마지막 작업 처리 대기 중일 가능성 발견 (Strike: {strike_count}/2). 이번 스케줄은 Skip합니다.")
+                return # 스킵
+        else:
+            # 상태가 정상(작업이 다 끝났거나, 큐에 아직 일이 많거나)이라면 스트라이크 초기화
+            self.redis_conn.delete('zombie_strike_count')
+
+
 
         # 둘 중 하나라도 0보다 크면(일이 안 끝났으면) 바로 종료
         if queue_len > 0 or working_len > 0:
@@ -236,7 +291,7 @@ class Container:
                         "working_len":working_len
                     }
                 )
-            return 
+            return
 
         # count용 전광판
         stats_mapping = {
@@ -285,8 +340,7 @@ class Container:
 
     # ====================================================
     # 작업자 전용 로직
-    def _run_consumer(self, testing_pin, date_, now, log):
-        log.info("[consumer] 작업자 컨테이너 부팅 완료. 컨베이어 벨트(Redis) 연결을 시도합니다...")
+    def _run_consumer(self, testing_pin, log):
         try:
             # 반장과 완벽하게 동일한 주소로 접속
             if self.engine_ in ["direct", "docker"]:
@@ -329,8 +383,13 @@ class Container:
                 # 💡 핵심: 꺼낼 때 내 주머니(클래스 변수)에 보따리를 넣어둡니다.
                 self.current_job_payload = json.loads(message)
                 data_id = self.current_job_payload['data_id']
-                producer_date = self.current_job_payload['date_'] # 반장이 작업 지시를 내린 날짜
-                producer_now = self.current_job_payload['now']    # 반장이 작업 지시를 내린 시간
+
+                # [2.5.7] @done_log: 작업자 시간을 그때그때 구하는 식으로 변경
+                date_now = tiu.get_now('년-월-일 시:분:초')
+                date_ = date_now.split(' ')[0]
+                now = date_now.split(' ')[1]
+                # producer_date = self.current_job_payload['date_'] # 반장이 작업 지시를 내린 날짜
+                # producer_now = self.current_job_payload['now']    # 반장이 작업 지시를 내린 시간
 
                 # [추가] 큐에서 일을 가져왔으니 '실제 작업 중(active_buses)' 전광판에 이름 올리기
                 self.redis_conn.sadd('active_buses', data_id)
@@ -355,24 +414,27 @@ class Container:
                 self.status = 1
                 # [2.4.1] @done_log: job 의 입력 변수에 log 추가
                 status, error_info, error_msg, result_dict = job.job(
-                    date_=producer_date, 
-                    now=producer_now, 
+                    date_=date_, 
+                    now=now, 
                     system_path=self.system_path, 
                     data_id=data_id, 
                     log=log
                 )
-                # @log 에러가 났든 아니든 일단 끝났으면 작업 자체를 큐에서 빼버리도록 수정
                 # 해당 작업은 버스 큐에서 빼버리기
                 self.redis_conn.srem('working_buses', data_id)
 
-                # [추가] 연산이 끝났으니 '실제 작업 중(active_buses)' 전광판에서 이름 지우기
+                # 연산이 끝났으니 '실제 작업 중(active_buses)' 전광판에서 이름 지우기
                 self.redis_conn.srem('active_buses', data_id)
+
+                # 주머니를 다시 비워줍니다. (다음 작업 직전에 꺼져도 반납할 게 없도록)
+                self.current_job_payload = None
 
                 # ================================================================
                 # 분석중 에러가 발생한 경우
                 if status == 2:
                     print(data_id)
-                    print(error_info)
+                    # [2.4.9] @done_log: error_info 를 print 하지 않도록 변경
+                    # print(error_info)
                     self.redis_conn.hincrby('current_batch_stats', 'error', 1)
 
                     # [2.4.2] @done_log: 에러로그 추가
@@ -404,10 +466,6 @@ class Container:
                         *self.maria_vars
                     )
 
-                # 주머니를 다시 비워줍니다. (다음 작업 직전에 꺼져도 반납할 게 없도록)
-                self.current_job_payload = None
-
-
                 # 진행률 계산 로직 추가
                 total = int(self.redis_conn.get('total_target') or 0) # 전체 스케줄 목표량
                 remains = self.redis_conn.llen('job_queue')           # 큐에 남은 대기량
@@ -434,9 +492,30 @@ class Container:
                         }
                     )
             except Exception as e:
+                
+                # [2.5.5] @done_log: 전체 except 에 좀비 방어 로직 추가
+                # [추가/수정] 1. 안전하게 삭제할 bus_id 확보 (에러가 bus_id 정의 전에 났을 수도 있으므로)
+                safe_data_id = None
+                if getattr(self, 'current_job_payload', None):
+                    safe_data_id = self.current_job_payload.get('data_id')
+                
+                # [추가/수정] 2. Redis 작업 명부에서 강제 삭제 (Redis 연결 에러로 인한 2차 뻗음 방지)
+                if safe_data_id:
+                    try:
+                        self.redis_conn.srem('working_buses', safe_data_id)
+                        self.redis_conn.srem('active_buses', safe_data_id)
+                    except Exception as redis_e:
+                        log.error(f"[consumer] 예외 처리 중 Redis 통신 에러 발생: {redis_e}")
+                
+                # [추가/수정] 3. 찌꺼기 페이로드 비우기
+                self.current_job_payload = None
+
+
+                # [2.5.7] @done_log: container error 기록시 온전한 에러메시지를 전부 기록하도록 수정
                 if self.engine_ in ["direct", "docker"]:
                     log.info(f"[consumer] {data_id} 작업 생성 중 에러 발생")
-                    log.error(e)
+                    e_info = u.get_error_info()
+                    log.error(e_info)
                 elif self.engine_ == "k8s":
                     log.info(
                         "[consumer] 에러", 
